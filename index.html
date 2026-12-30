@@ -84,6 +84,14 @@ code{word-break:break-all}
 <button id="bt-run">Start backtest</button>
 </form>
 <p id="bt-out" role="status"></p>
+<h2>Oefenbot (fictief geld)</h2>
+<p>Gebruikt de regels hierboven. <label>Stop de bot bij totaal verlies van (%) <input id="max-loss" type="number" value="10" min="1" max="100" required></label></p>
+<p><button id="bot-on" type="button">Bewaar en start</button> <button id="bot-off" type="button">Noodstop</button> <button id="bot-reset" type="button">Reset oefenrekening</button></p>
+<p id="bot-msg" role="alert"></p><p id="bot-live"></p><p id="bot-state"></p>
+<p id="trades" style="white-space:pre-line"></p>
+<h2>Verbetervoorstellen</h2>
+<p><button id="improve" type="button">Zoek verbeteringen</button></p>
+<p id="ideas" role="status"></p>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
@@ -194,7 +202,7 @@ async function openApp(){
   const{data,error}=await db.from('watchlist').select('markets').maybeSingle();
   $('auth').hidden=true;$('enroll').hidden=true;$('secret').textContent='';$('qr').removeAttribute('src');$('app').hidden=false;
   if(data){list=data.markets;selected=list[0]||''}
-  render();connect();
+  render();connect();loadBot();
   if(error)$('status').textContent='Je lijst kon niet worden geladen: '+error.message;
 }
 const fail=e=>{$('msg').textContent=e.message};
@@ -270,6 +278,59 @@ $('bt').onsubmit=async e=>{
   }catch(err){out.textContent='Backtest mislukt: '+err.message}
   btn.disabled=false;
 };
+const map={market:'market',fast:'fast',slow:'slow',stop:'stop_pct',start:'start_amount',stake:'stake',fee:'fee'};
+const note=t=>{$('bot-msg').textContent=t};
+async function loadBot(){
+  const{data:b,error}=await db.from('bot').select('*').maybeSingle();
+  if(error)return note('Bot niet geladen: '+error.message);
+  if(!b){$('bot-state').textContent='Nog geen botregels bewaard.';$('trades').textContent='';return}
+  for(const[id,col]of Object.entries(map))$('bt-'+id).value=b[col];
+  $('max-loss').value=b.max_loss;
+  $('bot-state').textContent=`${b.active?'Aan':'Uit'}. Kas: € ${Number(b.cash).toFixed(2)}. ${b.qty>0?`Positie: ${Number(b.qty).toPrecision(5)} (${b.market}), gekocht op ${price(b.entry)}. `:'Geen open positie. '}${b.status||'Nog niet gedraaid.'}`;
+  const{data:t,error:e2}=await db.from('paper_trades').select('*').order('at',{ascending:false}).limit(50);
+  if(e2)return note(e2.message);
+  $('trades').textContent=t.map(x=>`${new Date(x.at).toLocaleString('nl-NL')}: ${x.side} ${x.market} op ${price(x.price)} (${x.reason})`).join('\n')||'Nog geen trades.';
+}
+async function saveBot(active){
+  if(!$('bt').reportValidity()||!$('max-loss').reportValidity())return;
+  const row={max_loss:Number($('max-loss').value),active};
+  for(const[id,col]of Object.entries(map))row[col]=id==='market'?$('bt-market').value.trim().toUpperCase():Number($('bt-'+id).value);
+  const{error}=await db.from('bot').upsert(row);
+  note(error?'Niet opgeslagen: '+error.message:active?'Oefenbot staat aan.':'Regels bewaard, bot staat uit.');
+  loadBot();
+}
+$('bot-on').onclick=()=>saveBot(true);
+$('bot-off').onclick=async()=>{
+  const{data,error}=await db.from('bot').update({active:false}).not('market','is',null).select('active');
+  note(error?'STOPPEN MISLUKT: '+error.message:data.length?'Bot gestopt. Een open positie blijft staan.':'Er was geen bot om te stoppen.');loadBot();
+};
+let armed=0;
+$('bot-reset').onclick=async()=>{
+  if(Date.now()-armed>5000){armed=Date.now();return note('Klik nogmaals om alle oefentrades te wissen.')}
+  const{error}=await db.from('bot').delete().not('market','is',null);
+  note(error?error.message:'Oefenrekening gewist.');loadBot();
+};
+$('improve').onclick=async()=>{
+  const out=$('ideas'),n=id=>Number($('bt-'+id).value);out.textContent='Bezig met testen…';
+  try{
+    const base={fast:n('fast'),slow:n('slow'),stop:n('stop'),start:n('start'),stake:n('stake'),fee:n('fee')};
+    const k=await history($('bt-market').value.trim().toUpperCase(),n('days')),cut=Math.floor(k.length*.7);
+    if(cut<600)throw new Error('kies een langere periode (minstens 60 dagen)');
+    let best=base,score=simulate(k.slice(0,cut),base).profit;
+    for(const fast of[10,20,30])for(const slow of[50,100,200])for(const stop of[3,5,8]){
+      await new Promise(r=>setTimeout(r));
+      const p={...base,fast,slow,stop},r=simulate(k.slice(0,cut),p);
+      if(r.trades>=5&&r.profit>score){best=p;score=r.profit}
+    }
+    const test=p=>simulate(k.slice(cut-p.slow-1),p).profit,now=test(base),next=test(best);
+    if(best===base||next<=now){out.textContent='Geen voorstel dat op de controleperiode beter is. Houd je huidige regels.';return}
+    out.textContent=`Voorstel: gemiddelden ${best.fast}/${best.slow}, stop-loss ${best.stop}%. Op de controleperiode: € ${next.toFixed(2)} tegenover € ${now.toFixed(2)} nu. Geen garantie voor de toekomst. `;
+    const b=document.createElement('button');b.type='button';b.textContent='Vul in bij de regels';
+    b.onclick=()=>{for(const id of['fast','slow','stop'])$('bt-'+id).value=best[id];note('Ingevuld. Klik op "Bewaar en start" om ze te gebruiken.')};
+    out.append(b);
+  }catch(err){out.textContent='Mislukt: '+err.message}
+};
+setInterval(()=>{if(!$('app').hidden&&!document.activeElement.closest('#bt,#max-loss'))db.from('bot').select('active').maybeSingle().then(({data})=>{if(data)$('bot-live').textContent=data.active?'Bot staat aan':'Bot staat uit'})},60000);
 </script>
 </body>
 </html>
