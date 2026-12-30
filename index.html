@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'unsafe-inline'; img-src data:; connect-src https://bxseriufhpixncqstogj.supabase.co wss://ws.bitvavo.com; base-uri 'none'">
+<title>Mijn Bitvavo-koersen</title>
+<style>
+:root{color-scheme:light;--bg:#eef2f6;--panel:#fff;--ink:#132238;--soft:#5b6b80;--line:#d3dce6;--accent:#1f5eff;--up:#087a55;--down:#c02d3c}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1b2d;--panel:#17263c;--ink:#e8eef6;--soft:#9aabc1;--line:#2a3c57;--accent:#7aa2ff;--up:#4fd1a1;--down:#ff7b86}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:880px;margin:auto}
+h1{font-size:1.5rem;margin:0}
+#status{color:var(--soft);margin:0 0 16px}
+form{display:flex;gap:8px;margin-bottom:8px}
+input,button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 12px}
+input{flex:1;min-width:0}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.wrap{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}
+th,td{padding:10px 12px;text-align:right;border-bottom:1px solid var(--line)}
+th{font-weight:500;color:var(--soft);font-size:.875rem}
+th:first-child,td:first-child{text-align:left}
+tr.sel{box-shadow:inset 4px 0 var(--accent)}
+td button{border:0;background:none;padding:4px 0;font-weight:600}
+.up{color:var(--up)}.down{color:var(--down)}
+h2{font-size:1.125rem;margin:24px 0 8px}
+select{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:4px}
+canvas{display:block;width:100%;height:280px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+[hidden]{display:none!important}
+#auth{max-width:340px;margin:10vh auto}
+#auth form{flex-direction:column}
+#auth input{flex:none}
+#qr{width:200px;background:#fff;padding:8px}
+code{word-break:break-all}
+</style>
+</head>
+<body>
+<section id="auth">
+<h1>Inloggen</h1>
+<p id="msg" role="alert"></p>
+<form id="login">
+<input id="email" type="email" autocomplete="username" placeholder="E-mailadres" aria-label="E-mailadres" required>
+<input id="password" type="password" autocomplete="current-password" placeholder="Wachtwoord" aria-label="Wachtwoord" required>
+<button>Inloggen</button>
+</form>
+<div id="enroll" hidden>
+<p>Scan deze code met een authenticator-app. Lukt scannen niet, typ dan de sleutel over.</p>
+<img id="qr" alt="QR-code voor 2FA"><p><code id="secret"></code></p>
+</div>
+<form id="mfa" hidden>
+<input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" placeholder="Code van 6 cijfers" aria-label="2FA-code" required>
+<button>Bevestig code</button>
+</form>
+</section>
+<main id="app" hidden>
+<button id="logout" type="button" style="float:right">Uitloggen</button>
+<h1>Mijn Bitvavo-koersen</h1>
+<p id="status" role="status">Verbinden met Bitvavo…</p>
+<form id="add">
+<input id="market" list="markets" placeholder="Zoek een markt, bijv. SOL-EUR" aria-label="Markt toevoegen">
+<datalist id="markets"></datalist>
+<button>Voeg toe</button>
+</form>
+<div class="wrap"><table>
+<thead><tr><th>Markt</th><th>Koers</th><th>24 uur</th><th>Hoogste</th><th>Laagste</th><th>Volume (€)</th><th></th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<h2><span id="chartTitle"></span> <select id="interval" aria-label="Periode per punt">
+<option value="1m">per minuut</option><option value="15m">per kwartier</option><option value="1h" selected>per uur</option><option value="1d">per dag</option>
+</select></h2>
+<canvas id="chart" role="img" aria-label="Koersgrafiek"></canvas>
+<p id="range"></p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// Alleen de publishable key: deze is bedoeld om openbaar te zijn.
+const db=supabase.createClient('https://bxseriufhpixncqstogj.supabase.co','sb_publishable_rc1BNJ53DDlt9Hg5Ky62IQ_kCyzsFBB',{auth:{storage:sessionStorage}});
+const $=id=>document.getElementById(id);
+let list=['BTC-EUR','ETH-EUR','SOL-EUR'],valid=new Set(),data={},candles=[],ws,wait=1000,req=0;
+let selected=list[0]||'';
+const save=async()=>{const{error}=await db.from('watchlist').upsert({markets:list});if(error)$('status').textContent='Opslaan mislukt: '+error.message};
+const price=v=>v==null?'–':'€ '+Number(v).toLocaleString('nl-NL',{maximumSignificantDigits:6});
+const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
+
+function connect(){
+  ws=new WebSocket('wss://ws.bitvavo.com/v2/');
+  ws.onopen=()=>{wait=1000;$('status').textContent='Live verbonden';send({action:'getMarkets'});subscribe();loadCandles()};
+  ws.onclose=()=>{$('status').textContent='Verbinding verbroken, de getoonde koersen zijn niet actueel. Opnieuw proberen…';setTimeout(connect,wait);wait=Math.min(wait*2,30000)};
+  ws.onmessage=e=>{
+    const m=JSON.parse(e.data);
+    if(m.error||m.errorCode){$('status').textContent='Bitvavo meldt: '+(m.error||m.errorCode);return}
+    if(m.action==='getMarkets'){
+      $('markets').textContent='';
+      m.response.forEach(x=>{valid.add(x.market);const o=document.createElement('option');o.value=x.market;$('markets').append(o)});
+    }else if(m.action==='getTicker24h'){[].concat(m.response).forEach(update);render()}
+    else if(m.event==='ticker24h'){m.data.forEach(update);render();draw()}
+    else if(m.action==='getCandles'){
+      if(m.requestId!=null&&m.requestId!==req)return;
+      candles=m.response.map(c=>[+c[0],+c[4]]).sort((a,b)=>a[0]-b[0]);draw();
+    }
+  };
+}
+function update(t){
+  data[t.market]=Object.assign(data[t.market]||{},t);
+  if(t.market===selected&&candles.length&&t.last)candles[candles.length-1][1]=+t.last;
+}
+function subscribe(){
+  send({action:'getTicker24h'});
+  if(list.length)send({action:'subscribe',channels:[{name:'ticker24h',markets:list}]});
+}
+function loadCandles(){
+  $('chartTitle').textContent=selected;
+  if(selected)send({action:'getCandles',market:selected,interval:$('interval').value,limit:96,requestId:++req});
+}
+function select(m){selected=m;candles=[];draw();render();loadCandles()}
+function render(){
+  const focus=document.activeElement&&document.activeElement.dataset.key;
+  $('rows').textContent='';
+  list.forEach(m=>{
+    const d=data[m]||{},tr=document.createElement('tr');
+    if(m===selected)tr.className='sel';
+    const ch=d.open&&d.last?(d.last-d.open)/d.open*100:null;
+    const cell=(text,cls)=>{const td=document.createElement('td');td.textContent=text;if(cls)td.className=cls;tr.append(td);return td};
+    const button=(td,text,label,key,fn)=>{const b=document.createElement('button');b.textContent=text;b.setAttribute('aria-label',label);b.dataset.key=key;b.onclick=fn;td.append(b)};
+    button(cell(''),m,'Grafiek van '+m,'s'+m,()=>select(m));
+    cell(price(d.last));
+    cell(ch==null?'–':(ch>0?'+':'')+ch.toFixed(2).replace('.',',')+'%',ch>0?'up':ch<0?'down':'');
+    cell(price(d.high));cell(price(d.low));
+    cell(d.volumeQuote?Math.round(d.volumeQuote).toLocaleString('nl-NL'):'–');
+    button(cell(''),'✕','Verwijder '+m,'x'+m,()=>{
+      list=list.filter(x=>x!==m);save();
+      send({action:'unsubscribe',channels:[{name:'ticker24h',markets:[m]}]});
+      if(selected===m)select(list[0]||'');else render();
+    });
+    $('rows').append(tr);
+  });
+  if(focus){const b=[...document.querySelectorAll('[data-key]')].find(x=>x.dataset.key===focus);if(b)b.focus({preventScroll:true})}
+}
+function draw(){
+  const c=$('chart'),r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight,g=c.getContext('2d');
+  c.width=w*r;c.height=h*r;g.scale(r,r);$('range').textContent='';
+  if(candles.length<2)return;
+  const v=candles.map(x=>x[1]),lo=Math.min(...v),hi=Math.max(...v);
+  g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue('--accent');g.lineWidth=2;g.beginPath();
+  v.forEach((y,i)=>g.lineTo(12+i/(v.length-1)*(w-24),h-16-(y-lo)/(hi-lo||1)*(h-32)));
+  g.stroke();
+  const date=t=>new Date(t).toLocaleString('nl-NL',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+  $('range').textContent=`${date(candles[0][0])} tot ${date(candles.at(-1)[0])}. Laagste ${price(lo)}, hoogste ${price(hi)}.`;
+}
+$('add').onsubmit=e=>{
+  e.preventDefault();
+  const m=$('market').value.trim().toUpperCase();
+  if(!valid.has(m)){$('status').textContent='Markt niet gevonden. Kies er een uit de lijst.';return}
+  if(!list.includes(m)){list.push(m);save();subscribe()}
+  $('market').value='';select(m);
+};
+$('interval').onchange=()=>select(selected);
+addEventListener('resize',draw);
+setInterval(loadCandles,60000);
+let factorId;
+async function start(){
+  const{data:{session}}=await db.auth.getSession();
+  if(!session)return;
+  $('login').hidden=true;
+  const{data:level,error}=await db.auth.mfa.getAuthenticatorAssuranceLevel();
+  if(error)return fail(error);
+  if(level.currentLevel==='aal2')return openApp();
+  const{data:f,error:e2}=await db.auth.mfa.listFactors();
+  if(e2)return fail(e2);
+  if(f.totp.length)factorId=f.totp[0].id;
+  else{
+    for(const old of f.all.filter(x=>x.status!=='verified'))await db.auth.mfa.unenroll({factorId:old.id});
+    const{data,error:e3}=await db.auth.mfa.enroll({factorType:'totp'});
+    if(e3)return fail(e3);
+    factorId=data.id;$('qr').src=data.totp.qr_code;$('secret').textContent=data.totp.secret;$('enroll').hidden=false;
+  }
+  $('mfa').hidden=false;$('code').focus();
+}
+async function openApp(){
+  const{data,error}=await db.from('watchlist').select('markets').maybeSingle();
+  $('auth').hidden=true;$('enroll').hidden=true;$('secret').textContent='';$('qr').removeAttribute('src');$('app').hidden=false;
+  if(data){list=data.markets;selected=list[0]||''}
+  render();connect();
+  if(error)$('status').textContent='Je lijst kon niet worden geladen: '+error.message;
+}
+const fail=e=>{$('msg').textContent=e.message};
+$('login').onsubmit=async e=>{
+  e.preventDefault();$('msg').textContent='';
+  const{error}=await db.auth.signInWithPassword({email:$('email').value,password:$('password').value});
+  $('password').value='';
+  if(error)fail(error);else start();
+};
+$('mfa').onsubmit=async e=>{
+  e.preventDefault();$('msg').textContent='';
+  const{error}=await db.auth.mfa.challengeAndVerify({factorId,code:$('code').value});
+  $('code').value='';
+  if(error)fail(error);else openApp();
+};
+$('logout').onclick=async()=>{await db.auth.signOut();location.reload()};
+start();
+</script>
+</body>
+</html>
